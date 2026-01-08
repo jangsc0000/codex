@@ -282,6 +282,7 @@ impl CodexAuth {
 pub const OPENAI_API_KEY_ENV_VAR: &str = "OPENAI_API_KEY";
 pub const CODEX_API_KEY_ENV_VAR: &str = "CODEX_API_KEY";
 pub const CODEX_AUTH_JSON_PATHS_ENV_VAR: &str = "CODEX_AUTH_JSON_PATHS";
+const AUTH_POOL_POINTER_FILE: &str = "auth_pool_active.json";
 
 pub fn read_openai_api_key_from_env() -> Option<String> {
     env::var(OPENAI_API_KEY_ENV_VAR)
@@ -328,7 +329,9 @@ pub fn save_auth(
     auth_credentials_store_mode: AuthCredentialsStoreMode,
 ) -> std::io::Result<()> {
     let storage = create_auth_storage(codex_home.to_path_buf(), auth_credentials_store_mode);
-    storage.save(auth)
+    storage.save(auth)?;
+    sync_auth_pool_on_save(codex_home, auth, auth_credentials_store_mode);
+    Ok(())
 }
 
 /// Load CLI auth data using the configured credential store backend.
@@ -715,13 +718,17 @@ impl AuthManager {
         )
         .ok()
         .flatten();
+        let mut changed = false;
+        let mut updated = false;
         if let Ok(mut guard) = self.inner.write() {
-            let changed = !AuthManager::auths_equal(&guard.auth, &new_auth);
+            changed = !AuthManager::auths_equal(&guard.auth, &new_auth);
             guard.auth = new_auth;
-            changed
-        } else {
-            false
+            updated = true;
         }
+        if updated {
+            self.sync_auth_pool_active_index();
+        }
+        changed
     }
 
     fn auths_equal(a: &Option<CodexAuth>, b: &Option<CodexAuth>) -> bool {
@@ -758,6 +765,7 @@ impl AuthManager {
             Ok(token) => {
                 // Reload to pick up persisted changes.
                 self.reload();
+                self.sync_active_pool_auth();
                 Ok(Some(token))
             }
             Err(e) => {
@@ -817,6 +825,48 @@ impl AuthManager {
             false
         }
     }
+
+    fn sync_auth_pool_active_index(&self) {
+        let Some(active_path) = read_auth_pool_pointer(&self.codex_home) else {
+            return;
+        };
+        let Ok(mut guard) = self.auth_pool.lock() else {
+            return;
+        };
+        let Some(pool) = guard.as_mut() else {
+            return;
+        };
+        if let Some(index) = pool
+            .entries
+            .iter()
+            .position(|entry| entry.path == active_path)
+        {
+            pool.active_index = Some(index);
+        }
+    }
+
+    fn active_pool_path(&self) -> Option<PathBuf> {
+        let Ok(guard) = self.auth_pool.lock() else {
+            return None;
+        };
+        let pool = guard.as_ref()?;
+        let index = pool.active_index?;
+        pool.entries.get(index).map(|entry| entry.path.clone())
+    }
+
+    fn sync_active_pool_auth(&self) {
+        let Some(active_path) = self.active_pool_path() else {
+            return;
+        };
+        let codex_auth = storage::get_auth_file(&self.codex_home);
+        if let Err(err) = sync_auth_json(&codex_auth, &active_path) {
+            tracing::warn!(error = %err, "Failed to sync auth.json to auth pool");
+            return;
+        }
+        if let Err(err) = write_auth_pool_pointer(&self.codex_home, &active_path) {
+            tracing::warn!(error = %err, "Failed to update auth pool pointer");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -846,28 +896,19 @@ impl AuthPool {
         if auth_credentials_store_mode != AuthCredentialsStoreMode::File {
             return None;
         }
-        let raw = std::env::var_os(CODEX_AUTH_JSON_PATHS_ENV_VAR)?;
-        let mut seen = HashSet::new();
-        let mut entries = Vec::new();
-        for path in std::env::split_paths(&raw) {
-            if path.as_os_str().is_empty() {
-                continue;
-            }
-            let normalized = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if seen.insert(normalized.clone()) {
-                entries.push(AuthPoolEntry {
-                    path: normalized,
-                    status: AuthPoolStatus::Available,
-                });
-            }
-        }
-        if entries.is_empty() {
-            return None;
-        }
+        let entries = auth_pool_paths_from_env()?
+            .into_iter()
+            .map(|path| AuthPoolEntry {
+                path,
+                status: AuthPoolStatus::Available,
+            })
+            .collect::<Vec<_>>();
         let codex_auth_raw = storage::get_auth_file(codex_home);
         let codex_auth =
             dunce::canonicalize(&codex_auth_raw).unwrap_or_else(|_| codex_auth_raw.clone());
-        let active_index = entries.iter().position(|entry| entry.path == codex_auth);
+        let active_index = read_auth_pool_pointer(codex_home)
+            .and_then(|active| entries.iter().position(|entry| entry.path == active))
+            .or_else(|| entries.iter().position(|entry| entry.path == codex_auth));
         Some(Self {
             entries,
             active_index,
@@ -945,9 +986,166 @@ impl AuthPool {
 
         let codex_auth = storage::get_auth_file(codex_home);
         write_auth_json_bytes(&codex_auth, &target_bytes)?;
+        if let Err(err) = write_auth_pool_pointer(codex_home, target_path) {
+            tracing::warn!(error = %err, "Failed to update auth pool pointer");
+        }
         self.active_index = Some(index);
         Ok(())
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct AuthPoolPointer {
+    active_path: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AuthIdentity {
+    ApiKey(String),
+    AccountId(String),
+    WorkspaceId(String),
+    Email(String),
+}
+
+fn sync_auth_pool_on_save(
+    codex_home: &Path,
+    auth: &AuthDotJson,
+    auth_credentials_store_mode: AuthCredentialsStoreMode,
+) {
+    if auth_credentials_store_mode != AuthCredentialsStoreMode::File {
+        if env::var_os(CODEX_AUTH_JSON_PATHS_ENV_VAR).is_some() {
+            tracing::warn!(
+                "{CODEX_AUTH_JSON_PATHS_ENV_VAR} requires cli_auth_credentials_store_mode = \"file\""
+            );
+        }
+        return;
+    }
+
+    let Some(pool_paths) = auth_pool_paths_from_env() else {
+        return;
+    };
+    let Some(target_path) = resolve_auth_pool_target(codex_home, auth, &pool_paths) else {
+        tracing::warn!(
+            "{CODEX_AUTH_JSON_PATHS_ENV_VAR} is set but no matching auth pool entry was found"
+        );
+        return;
+    };
+
+    let serialized = match serde_json::to_vec_pretty(auth).map_err(std::io::Error::other) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to serialize auth.json for auth pool");
+            return;
+        }
+    };
+
+    if let Err(err) = write_auth_json_bytes(&target_path, &serialized) {
+        tracing::warn!(error = %err, "Failed to sync auth.json to auth pool");
+        return;
+    }
+    if let Err(err) = write_auth_pool_pointer(codex_home, &target_path) {
+        tracing::warn!(error = %err, "Failed to update auth pool pointer");
+    }
+}
+
+fn auth_pool_paths_from_env() -> Option<Vec<PathBuf>> {
+    let raw = std::env::var_os(CODEX_AUTH_JSON_PATHS_ENV_VAR)?;
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for path in std::env::split_paths(&raw) {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let normalized = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(normalized.clone()) {
+            paths.push(normalized);
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    Some(paths)
+}
+
+fn auth_pool_pointer_path(codex_home: &Path) -> PathBuf {
+    codex_home.join(AUTH_POOL_POINTER_FILE)
+}
+
+fn read_auth_pool_pointer(codex_home: &Path) -> Option<PathBuf> {
+    let path = auth_pool_pointer_path(codex_home);
+    let bytes = std::fs::read(path).ok()?;
+    let pointer: AuthPoolPointer = serde_json::from_slice(&bytes).ok()?;
+    Some(dunce::canonicalize(&pointer.active_path).unwrap_or(pointer.active_path))
+}
+
+fn write_auth_pool_pointer(codex_home: &Path, active_path: &Path) -> std::io::Result<()> {
+    let normalized = dunce::canonicalize(active_path).unwrap_or_else(|_| active_path.to_path_buf());
+    let pointer = AuthPoolPointer {
+        active_path: normalized,
+    };
+    let serialized = serde_json::to_vec_pretty(&pointer).map_err(std::io::Error::other)?;
+    let path = auth_pool_pointer_path(codex_home);
+    write_auth_json_bytes(&path, &serialized)
+}
+
+fn resolve_auth_pool_target(
+    codex_home: &Path,
+    auth: &AuthDotJson,
+    pool_paths: &[PathBuf],
+) -> Option<PathBuf> {
+    if pool_paths.is_empty() {
+        return None;
+    }
+    if let Some(active) = read_auth_pool_pointer(codex_home)
+        .and_then(|active| pool_paths.iter().find(|path| **path == active).cloned())
+    {
+        return Some(active);
+    }
+    if let Some(matched) = match_auth_identity(auth, pool_paths) {
+        return Some(matched);
+    }
+    if pool_paths.len() == 1 {
+        return Some(pool_paths[0].clone());
+    }
+    None
+}
+
+fn match_auth_identity(auth: &AuthDotJson, pool_paths: &[PathBuf]) -> Option<PathBuf> {
+    let identity = auth_identity(auth)?;
+    let mut matched = None;
+    for path in pool_paths {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(pool_auth) = serde_json::from_slice::<AuthDotJson>(&bytes) else {
+            continue;
+        };
+        if auth_identity(&pool_auth).as_ref() == Some(&identity) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(path.clone());
+        }
+    }
+    matched
+}
+
+fn auth_identity(auth: &AuthDotJson) -> Option<AuthIdentity> {
+    if let Some(api_key) = auth.openai_api_key.as_deref() {
+        return Some(AuthIdentity::ApiKey(api_key.to_string()));
+    }
+    let tokens = auth.tokens.as_ref()?;
+    if let Some(account_id) = tokens.account_id.as_deref() {
+        return Some(AuthIdentity::AccountId(account_id.to_string()));
+    }
+    if let Some(workspace_id) = tokens.id_token.chatgpt_account_id.as_deref() {
+        return Some(AuthIdentity::WorkspaceId(workspace_id.to_string()));
+    }
+    tokens
+        .id_token
+        .email
+        .as_deref()
+        .map(|email| AuthIdentity::Email(email.to_string()))
 }
 
 fn read_and_validate_auth_json(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -1263,6 +1461,57 @@ mod tests {
         assert_eq!(pool.active_index, Some(1));
 
         assert!(!pool.rotate(codex_home.path(), None));
+    }
+
+    #[test]
+    #[serial(codex_auth_pool)]
+    fn save_auth_syncs_matching_pool_entry() {
+        let codex_home = tempdir().unwrap();
+        let auth_path_one = codex_home.path().join("auth-1.json");
+        let auth_path_two = codex_home.path().join("auth-2.json");
+
+        let auth_one = AuthDotJson {
+            openai_api_key: Some("sk-one".to_string()),
+            tokens: None,
+            last_refresh: None,
+        };
+        let auth_two = AuthDotJson {
+            openai_api_key: Some("sk-two".to_string()),
+            tokens: None,
+            last_refresh: None,
+        };
+
+        write_auth_json_bytes(
+            &auth_path_one,
+            &serde_json::to_vec_pretty(&auth_one).expect("serialize auth-1"),
+        )
+        .expect("write auth-1");
+        write_auth_json_bytes(
+            &auth_path_two,
+            &serde_json::to_vec_pretty(&auth_two).expect("serialize auth-2"),
+        )
+        .expect("write auth-2");
+
+        let joined =
+            std::env::join_paths([auth_path_one.as_path(), auth_path_two.as_path()]).unwrap();
+        let joined = joined.to_string_lossy().to_string();
+        let _guard = EnvVarGuard::set(CODEX_AUTH_JSON_PATHS_ENV_VAR, &joined);
+
+        let updated = AuthDotJson {
+            openai_api_key: Some("sk-two".to_string()),
+            tokens: None,
+            last_refresh: Some(Utc::now()),
+        };
+        save_auth(codex_home.path(), &updated, AuthCredentialsStoreMode::File).expect("save auth");
+
+        let pool_auth = read_and_validate_auth_json(&auth_path_two).expect("read auth-2");
+        let pool_auth: AuthDotJson = serde_json::from_slice(&pool_auth).expect("parse auth-2");
+        assert_eq!(pool_auth, updated);
+
+        let pointer = read_auth_pool_pointer(codex_home.path()).expect("pointer should exist");
+        let expected =
+            dunce::canonicalize(&auth_path_two).unwrap_or_else(|_| auth_path_two.clone());
+        assert_eq!(pointer, expected);
     }
 
     async fn build_config(
