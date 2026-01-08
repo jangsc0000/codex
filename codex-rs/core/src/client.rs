@@ -344,44 +344,80 @@ impl ModelClient {
             return Ok(Vec::new());
         }
         let auth_manager = self.auth_manager.clone();
-        let auth = auth_manager.as_ref().and_then(|m| m.auth());
-        let api_provider = self
-            .provider
-            .to_api_provider(auth.as_ref().map(|a| a.mode))?;
-        let api_auth = auth_provider_from_auth(auth.clone(), &self.provider).await?;
-        let transport = ReqwestTransport::new(build_reqwest_client());
-        let request_telemetry = self.build_request_telemetry();
-        let client = ApiCompactClient::new(transport, api_provider, api_auth)
-            .with_telemetry(Some(request_telemetry));
+        let max_auth_rotations = auth_manager
+            .as_ref()
+            .map_or(0, |manager| manager.auth_pool_len());
+        let mut auth_rotation_attempts = 0usize;
+        loop {
+            let auth = auth_manager.as_ref().and_then(|m| m.auth());
+            let api_provider = self
+                .provider
+                .to_api_provider(auth.as_ref().map(|a| a.mode))?;
+            let api_auth = auth_provider_from_auth(auth.clone(), &self.provider).await?;
+            let transport = ReqwestTransport::new(build_reqwest_client());
+            let request_telemetry = self.build_request_telemetry();
+            let client = ApiCompactClient::new(transport, api_provider, api_auth)
+                .with_telemetry(Some(request_telemetry));
 
-        let instructions = prompt
-            .get_full_instructions(&self.get_model_info())
-            .into_owned();
-        let payload = ApiCompactionInput {
-            model: &self.get_model(),
-            input: &prompt.input,
-            instructions: &instructions,
-        };
-
-        let mut extra_headers = ApiHeaderMap::new();
-        if let SessionSource::SubAgent(sub) = &self.session_source {
-            let subagent = if let crate::protocol::SubAgentSource::Other(label) = sub {
-                label.clone()
-            } else {
-                serde_json::to_value(sub)
-                    .ok()
-                    .and_then(|v| v.as_str().map(std::string::ToString::to_string))
-                    .unwrap_or_else(|| "other".to_string())
+            let instructions = prompt
+                .get_full_instructions(&self.get_model_info())
+                .into_owned();
+            let payload = ApiCompactionInput {
+                model: &self.get_model(),
+                input: &prompt.input,
+                instructions: &instructions,
             };
-            if let Ok(val) = HeaderValue::from_str(&subagent) {
-                extra_headers.insert("x-openai-subagent", val);
+
+            let mut extra_headers = ApiHeaderMap::new();
+            if let SessionSource::SubAgent(sub) = &self.session_source {
+                let subagent = if let crate::protocol::SubAgentSource::Other(label) = sub {
+                    label.clone()
+                } else {
+                    serde_json::to_value(sub)
+                        .ok()
+                        .and_then(|v| v.as_str().map(std::string::ToString::to_string))
+                        .unwrap_or_else(|| "other".to_string())
+                };
+                if let Ok(val) = HeaderValue::from_str(&subagent) {
+                    extra_headers.insert("x-openai-subagent", val);
+                }
+            }
+
+            let err = match client
+                .compact_input(&payload, extra_headers)
+                .await
+                .map_err(map_api_error)
+            {
+                Ok(items) => return Ok(items),
+                Err(err) => err,
+            };
+
+            match err {
+                CodexErr::UsageLimitReached(e) => {
+                    if auth_rotation_attempts < max_auth_rotations
+                        && auth_manager
+                            .as_ref()
+                            .is_some_and(|manager| manager.try_rotate_on_usage_limit(e.resets_at))
+                    {
+                        auth_rotation_attempts += 1;
+                        continue;
+                    }
+                    return Err(CodexErr::UsageLimitReached(e));
+                }
+                CodexErr::QuotaExceeded | CodexErr::UsageNotIncluded => {
+                    if auth_rotation_attempts < max_auth_rotations
+                        && auth_manager
+                            .as_ref()
+                            .is_some_and(|manager| manager.try_rotate_on_usage_limit(None))
+                    {
+                        auth_rotation_attempts += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                err => return Err(err),
             }
         }
-
-        client
-            .compact_input(&payload, extra_headers)
-            .await
-            .map_err(map_api_error)
     }
 }
 

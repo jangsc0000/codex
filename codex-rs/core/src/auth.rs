@@ -6,9 +6,14 @@ use serde::Deserialize;
 use serde::Serialize;
 #[cfg(test)]
 use serial_test::serial;
+use std::collections::HashSet;
 use std::env;
 use std::fmt::Debug;
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -276,6 +281,7 @@ impl CodexAuth {
 
 pub const OPENAI_API_KEY_ENV_VAR: &str = "OPENAI_API_KEY";
 pub const CODEX_API_KEY_ENV_VAR: &str = "CODEX_API_KEY";
+pub const CODEX_AUTH_JSON_PATHS_ENV_VAR: &str = "CODEX_AUTH_JSON_PATHS";
 
 pub fn read_openai_api_key_from_env() -> Option<String> {
     env::var(OPENAI_API_KEY_ENV_VAR)
@@ -637,6 +643,7 @@ pub struct AuthManager {
     inner: RwLock<CachedAuth>,
     enable_codex_api_key_env: bool,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
+    auth_pool: Mutex<Option<AuthPool>>,
 }
 
 impl AuthManager {
@@ -656,11 +663,13 @@ impl AuthManager {
         )
         .ok()
         .flatten();
+        let auth_pool = AuthPool::from_env(&codex_home, auth_credentials_store_mode);
         Self {
             codex_home,
             inner: RwLock::new(CachedAuth { auth }),
             enable_codex_api_key_env,
             auth_credentials_store_mode,
+            auth_pool: Mutex::new(auth_pool),
         }
     }
 
@@ -674,6 +683,7 @@ impl AuthManager {
             inner: RwLock::new(cached),
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
+            auth_pool: Mutex::new(None),
         })
     }
 
@@ -686,6 +696,7 @@ impl AuthManager {
             inner: RwLock::new(cached),
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
+            auth_pool: Mutex::new(None),
         })
     }
 
@@ -770,6 +781,200 @@ impl AuthManager {
     pub fn get_auth_mode(&self) -> Option<AuthMode> {
         self.auth().map(|a| a.mode)
     }
+
+    pub fn auth_pool_len(&self) -> usize {
+        let Ok(guard) = self.auth_pool.lock() else {
+            return 0;
+        };
+        guard.as_ref().map_or(0, |pool| pool.entries.len())
+    }
+
+    pub fn try_rotate_on_usage_limit(&self, resets_at: Option<DateTime<Utc>>) -> bool {
+        if self.enable_codex_api_key_env && read_codex_api_key_from_env().is_some() {
+            tracing::warn!(
+                "{CODEX_AUTH_JSON_PATHS_ENV_VAR} ignored because {CODEX_API_KEY_ENV_VAR} is set"
+            );
+            return false;
+        }
+
+        if self.auth_credentials_store_mode != AuthCredentialsStoreMode::File {
+            tracing::warn!(
+                "{CODEX_AUTH_JSON_PATHS_ENV_VAR} requires cli_auth_credentials_store_mode = \"file\""
+            );
+            return false;
+        }
+
+        let Ok(mut guard) = self.auth_pool.lock() else {
+            return false;
+        };
+        let Some(pool) = guard.as_mut() else {
+            return false;
+        };
+        if pool.rotate(&self.codex_home, resets_at) {
+            self.reload();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug)]
+enum AuthPoolStatus {
+    Available,
+    ExhaustedUntil(DateTime<Utc>),
+    Exhausted,
+}
+
+#[derive(Debug)]
+struct AuthPoolEntry {
+    path: PathBuf,
+    status: AuthPoolStatus,
+}
+
+#[derive(Debug)]
+struct AuthPool {
+    entries: Vec<AuthPoolEntry>,
+    active_index: Option<usize>,
+}
+
+impl AuthPool {
+    fn from_env(
+        codex_home: &Path,
+        auth_credentials_store_mode: AuthCredentialsStoreMode,
+    ) -> Option<Self> {
+        if auth_credentials_store_mode != AuthCredentialsStoreMode::File {
+            return None;
+        }
+        let raw = std::env::var_os(CODEX_AUTH_JSON_PATHS_ENV_VAR)?;
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for path in std::env::split_paths(&raw) {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let normalized = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(normalized.clone()) {
+                entries.push(AuthPoolEntry {
+                    path: normalized,
+                    status: AuthPoolStatus::Available,
+                });
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let codex_auth_raw = storage::get_auth_file(codex_home);
+        let codex_auth =
+            dunce::canonicalize(&codex_auth_raw).unwrap_or_else(|_| codex_auth_raw.clone());
+        let active_index = entries.iter().position(|entry| entry.path == codex_auth);
+        Some(Self {
+            entries,
+            active_index,
+        })
+    }
+
+    fn rotate(&mut self, codex_home: &Path, resets_at: Option<DateTime<Utc>>) -> bool {
+        self.mark_active_exhausted(resets_at);
+        for _ in 0..self.entries.len() {
+            let Some(next_index) = self.next_available_index() else {
+                return false;
+            };
+            if let Err(err) = self.switch_to_index(codex_home, next_index) {
+                tracing::warn!(error = %err, "Failed to switch auth.json from pool");
+                self.entries[next_index].status = AuthPoolStatus::Exhausted;
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn mark_active_exhausted(&mut self, resets_at: Option<DateTime<Utc>>) {
+        let Some(index) = self.active_index else {
+            return;
+        };
+        self.entries[index].status = match resets_at {
+            Some(resets_at) => AuthPoolStatus::ExhaustedUntil(resets_at),
+            None => AuthPoolStatus::Exhausted,
+        };
+    }
+
+    fn next_available_index(&mut self) -> Option<usize> {
+        let now = Utc::now();
+        let total = self.entries.len();
+        if total == 0 {
+            return None;
+        }
+        let start = self.active_index.map_or(0, |idx| (idx + 1) % total);
+        for offset in 0..total {
+            let index = (start + offset) % total;
+            let entry = &mut self.entries[index];
+            if let AuthPoolStatus::ExhaustedUntil(resets_at) = entry.status {
+                if resets_at <= now {
+                    entry.status = AuthPoolStatus::Available;
+                }
+            }
+            if matches!(entry.status, AuthPoolStatus::Available) && Some(index) != self.active_index
+            {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn switch_to_index(&mut self, codex_home: &Path, index: usize) -> std::io::Result<()> {
+        let target_path = self
+            .entries
+            .get(index)
+            .map(|entry| entry.path.as_path())
+            .ok_or_else(|| std::io::Error::other("auth pool index out of bounds"))?;
+        let target_bytes = read_and_validate_auth_json(target_path)?;
+
+        if let Some(active_index) = self.active_index {
+            let active_path = self.entries[active_index].path.clone();
+            let codex_auth_path_raw = storage::get_auth_file(codex_home);
+            let codex_auth_path = dunce::canonicalize(&codex_auth_path_raw)
+                .unwrap_or_else(|_| codex_auth_path_raw.clone());
+            if active_path != codex_auth_path {
+                if let Err(err) = sync_auth_json(&codex_auth_path, &active_path) {
+                    tracing::warn!(error = %err, "Failed to sync active auth.json back to pool");
+                }
+            }
+        }
+
+        let codex_auth = storage::get_auth_file(codex_home);
+        write_auth_json_bytes(&codex_auth, &target_bytes)?;
+        self.active_index = Some(index);
+        Ok(())
+    }
+}
+
+fn read_and_validate_auth_json(path: &Path) -> std::io::Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice::<AuthDotJson>(&bytes).map_err(std::io::Error::other)?;
+    Ok(bytes)
+}
+
+fn sync_auth_json(from: &Path, to: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(from)?;
+    write_auth_json_bytes(to, &bytes)
+}
+
+fn write_auth_json_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.truncate(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1001,6 +1206,63 @@ mod tests {
         let auth_json = serde_json::to_string_pretty(&auth_json_data)?;
         std::fs::write(auth_file, auth_json)?;
         Ok(fake_jwt)
+    }
+
+    #[test]
+    fn auth_pool_rotates_between_entries() {
+        let codex_home = tempdir().unwrap();
+        super::login_with_api_key(codex_home.path(), "sk-base", AuthCredentialsStoreMode::File)
+            .expect("write base auth");
+
+        let auth_path_one = codex_home.path().join("auth-1.json");
+        let auth_path_two = codex_home.path().join("auth-2.json");
+        write_auth_json_bytes(
+            &auth_path_one,
+            &serde_json::to_vec_pretty(&AuthDotJson {
+                openai_api_key: Some("sk-one".to_string()),
+                tokens: None,
+                last_refresh: None,
+            })
+            .expect("serialize auth-1"),
+        )
+        .expect("write auth-1");
+        write_auth_json_bytes(
+            &auth_path_two,
+            &serde_json::to_vec_pretty(&AuthDotJson {
+                openai_api_key: Some("sk-two".to_string()),
+                tokens: None,
+                last_refresh: None,
+            })
+            .expect("serialize auth-2"),
+        )
+        .expect("write auth-2");
+
+        let mut pool = AuthPool {
+            entries: vec![
+                AuthPoolEntry {
+                    path: auth_path_one,
+                    status: AuthPoolStatus::Available,
+                },
+                AuthPoolEntry {
+                    path: auth_path_two,
+                    status: AuthPoolStatus::Available,
+                },
+            ],
+            active_index: None,
+        };
+
+        assert!(pool.rotate(codex_home.path(), None));
+        let storage = FileAuthStorage::new(codex_home.path().to_path_buf());
+        let auth = storage.load().expect("load auth").expect("auth exists");
+        assert_eq!(auth.openai_api_key.as_deref(), Some("sk-one"));
+        assert_eq!(pool.active_index, Some(0));
+
+        assert!(pool.rotate(codex_home.path(), None));
+        let auth = storage.load().expect("load auth").expect("auth exists");
+        assert_eq!(auth.openai_api_key.as_deref(), Some("sk-two"));
+        assert_eq!(pool.active_index, Some(1));
+
+        assert!(!pool.rotate(codex_home.path(), None));
     }
 
     async fn build_config(

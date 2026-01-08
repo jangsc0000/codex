@@ -2494,6 +2494,8 @@ async fn run_turn(
     };
 
     let mut retries = 0;
+    let mut auth_rotation_attempts = 0usize;
+    let max_auth_rotations = sess.services.auth_manager.auth_pool_len();
     loop {
         let err = match try_run_turn(
             Arc::clone(&router),
@@ -2510,14 +2512,37 @@ async fn run_turn(
                 sess.set_total_tokens_full(&turn_context).await;
                 return Err(CodexErr::ContextWindowExceeded);
             }
-            Err(CodexErr::UsageLimitReached(e)) => {
-                let rate_limits = e.rate_limits.clone();
-                if let Some(rate_limits) = rate_limits {
+            Err(err) => err,
+        };
+
+        let err = match err {
+            CodexErr::UsageLimitReached(e) => {
+                if let Some(rate_limits) = e.rate_limits.clone() {
                     sess.update_rate_limits(&turn_context, rate_limits).await;
+                }
+                if auth_rotation_attempts < max_auth_rotations
+                    && sess
+                        .services
+                        .auth_manager
+                        .try_rotate_on_usage_limit(e.resets_at)
+                {
+                    auth_rotation_attempts += 1;
+                    retries = 0;
+                    continue;
                 }
                 return Err(CodexErr::UsageLimitReached(e));
             }
-            Err(err) => err,
+            CodexErr::QuotaExceeded | CodexErr::UsageNotIncluded => {
+                if auth_rotation_attempts < max_auth_rotations
+                    && sess.services.auth_manager.try_rotate_on_usage_limit(None)
+                {
+                    auth_rotation_attempts += 1;
+                    retries = 0;
+                    continue;
+                }
+                return Err(err);
+            }
+            err => err,
         };
 
         if !err.is_retryable() {
